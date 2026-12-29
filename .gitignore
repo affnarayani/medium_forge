@@ -4,4 +4,3 @@ encrypt.py
 .venv/
 __pycache__/
 /error/
-chatgpt_cookies/

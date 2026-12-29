@@ -9,8 +9,7 @@ from typing import List, Dict, Any
 
 from dotenv import load_dotenv
 
-from playwright.sync_api import sync_playwright
-from playwright_stealth import Stealth
+from patchright.sync_api import sync_playwright
 
 from common.config_loader import get
 from common.crypto import load_cookies, get_env_decrypt_key
@@ -28,7 +27,7 @@ if not DECRYPT_KEY:
 # =========================
 HEADLESS = get("headless", True)
 USER_AGENT = get("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-MEDIUM_URL = get("medium_url", "https://medium.com/")
+MEDIUM_URL = get("medium_url", "https://medium.com/new-story")
 PBKDF2_ITERATIONS = get("pbkdf2_iterations", 200000)
 
 MEDIUM_COOKIES_FILE = Path("medium_cookies/medium_cookies.json.encrypted")
@@ -123,8 +122,7 @@ def run():
     # =========================
     # STEALTH SETUP & LOGIN
     # =========================
-    stealth = Stealth()
-    pw_cm = stealth.use_sync(sync_playwright())
+    pw_cm = sync_playwright()
     pw = pw_cm.__enter__()
 
     browser = None
@@ -154,12 +152,6 @@ def run():
         print("[STEP] Opening Medium URL...", flush=True)
         page.goto(MEDIUM_URL, wait_until="load")
         print("[OK] Medium URL opened completely (Logged In)", flush=True)
-        custom_random_wait(MIN_RANDOM_WAIT, MAX_RANDOM_WAIT)
-
-        # Click write button
-        header_write_btn = resolve_locator(page, PLATFORM, "medium_header_write_button", "Medium header write button")
-        if header_write_btn is not None:
-            header_write_btn.click()
         custom_random_wait(MIN_RANDOM_WAIT, MAX_RANDOM_WAIT)
 
         # ============================================

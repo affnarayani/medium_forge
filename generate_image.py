@@ -1,67 +1,143 @@
 import os
 import sys
 import json
-import time
-import random
 from pathlib import Path
+from urllib.parse import urlencode
+import urllib.request
+import urllib.error
 
 from dotenv import load_dotenv
 
-from playwright.sync_api import sync_playwright
-from playwright_stealth import Stealth
+from google import genai
 
 from common.config_loader import get
-from common.crypto import load_cookies, get_env_decrypt_key
-from common.locator_loader import resolve_locator, apply_auto_correct
-from common.screenshot import capture_error_screenshot, upload_to_onlyfiles
 
 load_dotenv()
 
-DECRYPT_KEY = os.getenv("DECRYPT_KEY")
-if not DECRYPT_KEY:
-    raise RuntimeError("DECRYPT_KEY missing")
-
-# =========================
-# CONFIG (from json/config.json)
-# =========================
-HEADLESS = get("headless", True)
-USER_AGENT = get("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-CHATGPT_URL = get("chatgpt_url", "https://chatgpt.com/")
-PBKDF2_ITERATIONS = get("pbkdf2_iterations", 200000)
-MAX_RETRIES = get("max_retries", 10)
-
-COOKIES_DIR = Path("chatgpt_cookies")
-IMAGE_DIR = Path("image")
-IMAGE_DIR.mkdir(exist_ok=True)
-
-MIN_RANDOM_WAIT = get("min_random_wait", 15)
-MAX_RANDOM_WAIT = get("max_random_wait", 30)
-MIN_RANDOM_WAIT_LONG = get("min_random_wait_long", 30)
-MAX_RANDOM_WAIT_LONG = get("max_random_wait_long", 60)
-MIN_RANDOM_WAIT_SHORT = get("min_random_wait_short", 3)
-MAX_RANDOM_WAIT_SHORT = get("max_random_wait_short", 5)
-
 STATUS_FILE = Path("json/status.json")
 ARTICLE_FILE = Path("json/article.json")
+IMAGE_DIR = Path("image")
+IMAGE_DIR.mkdir(exist_ok=True)
+IMAGE_PATH = IMAGE_DIR / "pin.png"
 
-PLATFORM = "chatgpt"
+GEMINI_MODEL = get("gemini_model", "gemini-3.5-flash-lite")
+API_URL = "https://bing-works.onrender.com/generate"
+MAX_PROMPT_CHARS = 1800
+TARGET_PROMPT_CHARS = 1500
+MAX_POLICY_RETRIES = 5
+MAX_CHAR_REWRITE_ATTEMPTS = 100
+REQUEST_TIMEOUT = 180
 
 
-# =========================
-# RANDOM WAIT
-# =========================
-def custom_random_wait(min_sec, max_sec):
-    seconds = random.uniform(min_sec, max_sec)
-    print(f"[WAIT] Sleeping for {seconds:.2f} seconds...", flush=True)
-    time.sleep(seconds)
+def load_env(path=".env"):
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip())
 
 
-# =========================
-# MAIN
-# =========================
+def prompt_char_count(prompt: str) -> int:
+    """Strict character count for the image generation prompt."""
+    return len(prompt)
+
+
+def detect_aspect(prompt: str) -> str:
+    """Guess image orientation/aspect from the generation prompt text."""
+    text = prompt.lower()
+    if "16:9" in text or "landscape" in text or "wide" in text:
+        return "landscape"
+    if "9:16" in text or "portrait" in text:
+        return "portrait"
+    return "square"
+
+
+def call_image_api(prompt: str, aspect: str, api_key: str):
+    params = {"prompt": prompt, "aspect": aspect, "x_api_key": api_key}
+    url = API_URL + "?" + urlencode(params)
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+        body = resp.read().decode("utf-8")
+        return resp.status, body
+
+
+def download_image(image_url: str, dest: Path) -> bool:
+    try:
+        with urllib.request.urlopen(image_url, timeout=REQUEST_TIMEOUT) as resp:
+            data = resp.read()
+        dest.write_bytes(data)
+        return True
+    except Exception as e:
+        print(f"[WARNING] Image download failed: {e}", flush=True)
+        return False
+
+
+def rewrite_prompt_via_gemini(current_prompt: str, failed_prompts: list, char_instruction: str) -> str:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        print("[WARNING] GEMINI_API_KEY not set. Cannot rewrite prompt.", flush=True)
+        return current_prompt
+
+    client = genai.Client(api_key=api_key)
+
+    failed_context = ""
+    if failed_prompts:
+        failed_context = (
+            "\n\nReference — the following prompts were already tried and did NOT work "
+            "(policy rejection or other failure). Do NOT repeat them or anything similar:\n"
+        )
+        for i, fp in enumerate(failed_prompts, 1):
+            failed_context += f"{i}. {fp}\n"
+
+    rewrite_prompt = (
+        "You are a prompt engineer for Bing Image Generation. "
+        "Rewrite the given image-generation prompt so it is compliant with Bing image generation content policy. "
+        + char_instruction +
+        "\n\nOriginal prompt:\n" + current_prompt + failed_context +
+        "\nReturn ONLY the rewritten prompt text, no markdown, no code block, no explanation."
+    )
+
+    try:
+        response = client.models.generate_content(model=GEMINI_MODEL, contents=rewrite_prompt)
+        text = (response.text or "").strip().strip("`").strip()
+        if text:
+            return text
+    except Exception as e:
+        print(f"[WARNING] Gemini prompt rewrite failed: {e}", flush=True)
+    return current_prompt
+
+
+def enforce_char_limit(prompt: str, failed_prompts: list) -> str:
+    """Keep rewriting via Gemini until the prompt is within 1800 characters (no 5-retry cap here)."""
+    attempts = 0
+    while prompt_char_count(prompt) > MAX_PROMPT_CHARS and attempts < MAX_CHAR_REWRITE_ATTEMPTS:
+        attempts += 1
+        print(
+            f"[STEP] Prompt exceeds {MAX_PROMPT_CHARS} chars ({prompt_char_count(prompt)}). "
+            f"Rewriting via Gemini... (attempt {attempts})",
+            flush=True,
+        )
+        prompt = rewrite_prompt_via_gemini(
+            prompt,
+            failed_prompts,
+            f"Rewrite the prompt to be around {TARGET_PROMPT_CHARS} characters. "
+            f"Hard limit: it must never exceed {MAX_PROMPT_CHARS} characters. "
+            f"Keep the core visual intent intact.",
+        )
+    if prompt_char_count(prompt) > MAX_PROMPT_CHARS:
+        print(
+            f"[WARNING] Prompt still exceeds {MAX_PROMPT_CHARS} chars after {MAX_CHAR_REWRITE_ATTEMPTS} attempts.",
+            flush=True,
+        )
+    return prompt
+
+
 def run():
-    apply_auto_correct()
-    print("[START] Script started", flush=True)
+    print("[START] Image generation script started", flush=True)
 
     # =========================
     # STATUS CHECK
@@ -83,213 +159,119 @@ def run():
 
     print("[OK] Status check passed. Proceeding to image generation...", flush=True)
 
-    # Load article data
+    load_env()
+    api_key = os.getenv("API_KEY")
+    if not api_key:
+        print("API_KEY not found in .env")
+        return
+
     print("[STEP] Loading article JSON...", flush=True)
     ARTICLE_FILE.parent.mkdir(parents=True, exist_ok=True)
     with ARTICLE_FILE.open("r", encoding="utf-8") as json_file:
         article_data = json.load(json_file)
     article_title = article_data["title"]
+    article_keywords = article_data.get("keywords", [])
     print(f"[OK] Article Title extracted: {article_title}", flush=True)
 
-    article_keywords = article_data["keywords"]
-    print(f"[OK] Article Keywords extracted: {article_keywords}", flush=True)
+    # Build image generation prompt from article details
+    base_prompt = (
+        "You are an expert AI image engineer specializing in editorial and article cover visuals. "
+        "Based on the following article details, generate a highly descriptive, cinematic, and emotionally resonant image "
+        "suitable for a Medium article header image. The image should NOT look like a book cover. "
+        "Instead, it should feel like a high-quality editorial photograph or digital artwork — "
+        "think conceptual, atmospheric, and thought-provoking, the kind used in top Medium publications. "
+        "The scene should metaphorically represent the core theme without showing any text, titles, or book covers. "
+        "Vary the visual style intentionally — choose ONE of the following that best fits the article's emotional tone: "
+        "surreal illustration, cinematic photography, abstract art, minimalist concept art, or moody atmospheric scene. "
+        "Do NOT default to clichéd imagery like figures surrounded by swirling thoughts or cracked heads. "
+        "Push toward unexpected, elegant, and original visual metaphors that feel fresh and premium. "
+        "Respond ONLY with the final optimized image. Do not include any introduction, explanation, or markdown.\n\n"
+        "Article Details:\n"
+        f"Title: {article_title}\n"
+        f"Core Keywords: {', '.join(article_keywords)}\n"
+        "STRICT RULES: No text, no words, no letters, no book covers, no logos anywhere in the image. "
+        "Suitable as a Medium article hero image."
+    )
 
-    encrypted_files = list(COOKIES_DIR.glob("*.encrypted"))
-    if not encrypted_files:
-        raise RuntimeError("❌ No .encrypted cookie files found in 'chatgpt_cookies/' folder")
+    aspect = detect_aspect(base_prompt)
+    print(f"[OK] Detected image aspect/orientation from prompt: {aspect}", flush=True)
 
-    CHATGPT_COOKIES_FILE = random.choice(encrypted_files)
-    print(f"[OK] Randomly selected cookie file: {CHATGPT_COOKIES_FILE.name}", flush=True)
+    current_prompt = base_prompt
+    failed_prompts = []
 
-    cookies = load_cookies(Path(CHATGPT_COOKIES_FILE))
-    print(f"[OK] Total cookies loaded: {len(cookies)}", flush=True)
+    # Enforce character limit first (unlimited retries until under 1800)
+    current_prompt = enforce_char_limit(current_prompt, failed_prompts)
 
-    stealth = Stealth()
-    pw_cm = stealth.use_sync(sync_playwright())
-    pw = pw_cm.__enter__()
+    success = False
+    api_response = None
 
-    browser = None
-    page = None
-    try:
-        browser = pw.chromium.launch(
-            headless=HEADLESS,
-            args=[
-                "--start-maximized",
-                "--disable-blink-features=AutomationControlled"
-            ]
-        )
+    for attempt in range(1, MAX_POLICY_RETRIES + 1):
+        print(f"[STEP] Calling image generation API... Attempt {attempt}/{MAX_POLICY_RETRIES}", flush=True)
+        try:
+            status, body = call_image_api(current_prompt, aspect, api_key)
+        except urllib.error.HTTPError as e:
+            status = e.code
+            body = e.read().decode("utf-8", errors="replace")
+            print(f"[API] HTTP {status}: {body}", flush=True)
+        except urllib.error.URLError as e:
+            print(f"[API] URL error: {e}", flush=True)
+            break
+        except Exception as e:
+            print(f"[API] Unexpected error: {e}", flush=True)
+            break
 
-        context = browser.new_context(
-            no_viewport=True,
-            user_agent=USER_AGENT
-        )
+        if status == 200:
+            print(f"[OK] Image generation succeeded: {body}", flush=True)
+            api_response = body
+            success = True
+            break
 
-        context.grant_permissions(["clipboard-read", "clipboard-write"])
+        if status == 400 and ("content policy" in body.lower() or "policy" in body.lower()):
+            print(f"[WARNING] Prompt rejected by content policy. Rewriting via Gemini 3.5 flash lite...", flush=True)
+            failed_prompts.append(current_prompt)
+            current_prompt = rewrite_prompt_via_gemini(
+                current_prompt,
+                failed_prompts,
+                f"Rewrite the prompt to be compliant with Bing image generation content policy. "
+                f"Target length: around {TARGET_PROMPT_CHARS} characters. "
+                f"Hard limit: never exceed {MAX_PROMPT_CHARS} characters.",
+            )
+            current_prompt = enforce_char_limit(current_prompt, failed_prompts)
+            continue
 
-        print("[STEP] Adding cookies to browser context...", flush=True)
-        context.add_cookies(cookies)
+        print(f"[ERROR] Image generation API returned status {status}. Body: {body}", flush=True)
+        break
 
-        page = context.new_page()
-        print("[OK] Cookies added successfully", flush=True)
-
-        # Image generation prompt (must not be changed)
-        prompt = (
-            "You are an expert AI image engineer specializing in editorial and article cover visuals. "
-            "Based on the following article details, generate a highly descriptive, cinematic, and emotionally resonant image "
-            "suitable for a Medium article header image. The image should NOT look like a book cover. "
-            "Instead, it should feel like a high-quality editorial photograph or digital artwork — "
-            "think conceptual, atmospheric, and thought-provoking, the kind used in top Medium publications. "
-            "The scene should metaphorically represent the core theme without showing any text, titles, or book covers. "
-            "Vary the visual style intentionally — choose ONE of the following that best fits the article's emotional tone: "
-            "surreal illustration, cinematic photography, abstract art, minimalist concept art, or moody atmospheric scene. "
-            "Do NOT default to clichéd imagery like figures surrounded by swirling thoughts or cracked heads. "
-            "Push toward unexpected, elegant, and original visual metaphors that feel fresh and premium. "
-            "Respond ONLY with the final optimized image. Do not include any introduction, explanation, or markdown.\n\n"
-            "Article Details:\n"
-            f"Title: {article_title}\n"
-            f"Core Keywords: {', '.join(article_keywords)}\n"
-            "STRICT RULES: No text, no words, no letters, no book covers, no logos anywhere in the image. "
-            "Suitable as a Medium article hero image."
-        )
-
-        print("[STEP] Opening ChatGPT Main URL...", flush=True)
-        page.goto(CHATGPT_URL, wait_until="load")
-        print("[OK] URL opened", flush=True)
-
-        # Initial random wait (30-60 seconds)
-        print("[STEP] Performing initial random wait (30-60 seconds)...", flush=True)
-        custom_random_wait(MIN_RANDOM_WAIT_LONG, MAX_RANDOM_WAIT_LONG)
-
-        # ============================================
-        # CHECK LOGIN SUCCESS VIA USER PROFILE BUTTON
-        # ============================================
-        print("[STEP] Checking login success via profile button...", flush=True)
-        profile_button = resolve_locator(page, PLATFORM, "chatgpt_profile_button", "User profile/login menu button")
-
-        if profile_button is not None and profile_button.count() > 0:
-            print(f"[OK] LOGIN SUCCESS: Profile button found -> '{profile_button.first.get_attribute('aria-label') or 'User Account'}'", flush=True)
-        else:
-            print("[WARNING] Profile button not detected directly, proceeding with caution...", flush=True)
-
-        # Step 1: Open image creation mode
-        print("[STEP] Locating 'Create an image' button...", flush=True)
-        create_image_btn = resolve_locator(page, PLATFORM, "chatgpt_create_image_button", "Create an image button")
-
-        if create_image_btn is not None and create_image_btn.count() > 0:
-            create_image_btn.first.click()
-            print("[STEP] Create an image button clicked!", flush=True)
-            custom_random_wait(MIN_RANDOM_WAIT_SHORT, MAX_RANDOM_WAIT_SHORT)
-        else:
-            print("[INFO] 'Create an image' button not found, proceeding to chat input anyway.", flush=True)
-
-        # Step 2: Locate chat box and type prompt (with fallbacks via resolve_locator)
-        print("[STEP] Locating chat textbox...", flush=True)
-        chat_box = resolve_locator(page, PLATFORM, "chatgpt_textbox", "ChatGPT chat input textbox")
-
-        if chat_box is not None and chat_box.count() > 0:
-            chat_box.first.click()
-            print("[OK] Textbox located and clicked successfully.", flush=True)
-        else:
-            raise RuntimeError("❌ Textbox locator could not be loaded (all strategies failed).")
-
-        prompt_text = f"Generate a photorealistic or artistic editorial image with a size strictly of 1672x941 px at a 16:9 aspect ratio. The image should serve as a compelling Medium article header — no text, no overlays, no book covers. Depict the following scene in high detail and cinematic quality: {prompt}"
-        print(f"[STEP] Filling prompt: '{prompt_text}'", flush=True)
-        chat_box.first.fill(prompt_text)
-        custom_random_wait(MIN_RANDOM_WAIT_SHORT, MAX_RANDOM_WAIT_SHORT)
-
-        page.keyboard.press("Enter")
-        print("[OK] Prompt sent successfully", flush=True)
-
-        # Step 3: Wait for image generation -> Share button -> Download
-        share_button = None
-        found_share = False
-
-        for attempt in range(1, MAX_RETRIES + 1):
-            print(f"[STEP] Waiting for image generation... Attempt {attempt}/{MAX_RETRIES}", flush=True)
-            custom_random_wait(MIN_RANDOM_WAIT_LONG, MAX_RANDOM_WAIT_LONG)
-
-            try:
-                locator = resolve_locator(page, PLATFORM, "chatgpt_share_image_button", "Share this image button")
-                if locator is not None and locator.is_visible():
-                    share_button = locator
-                    found_share = True
-                    print("✅ 'Share this image' button located successfully!", flush=True)
-                    break
-            except Exception as loc_err:
-                print(f"[INFO] Share locator exception: {loc_err}", flush=True)
-
-            print(f"[WARNING] Share button not visible on attempt {attempt}. Retrying...", flush=True)
-
-        if not found_share or share_button is None:
-            print("❌ Error: 'Share this image' button not found after retries. Exiting program.", flush=True)
-            if page is not None:
-                try:
-                    screenshot_path = capture_error_screenshot(page)
-                    upload_to_onlyfiles(screenshot_path)
-                except Exception as screenshot_err:
-                    print(f"[WARNING] Could not capture or upload screenshot: {screenshot_err}", flush=True)
-            sys.exit(1)
-
-        print("[STEP] Clicking 'Share this image' button...", flush=True)
-        share_button.click()
-        custom_random_wait(MIN_RANDOM_WAIT_SHORT, MAX_RANDOM_WAIT_SHORT)
-
-        print("[STEP] Clicking 'Download' button...", flush=True)
-        download_btn = resolve_locator(page, PLATFORM, "chatgpt_download_button", "Download button")
-
-        if download_btn is None or download_btn.count() == 0:
-            print("❌ Error: 'Download' button not found. Exiting program.", flush=True)
-            if page is not None:
-                try:
-                    screenshot_path = capture_error_screenshot(page)
-                    upload_to_onlyfiles(screenshot_path)
-                except Exception as screenshot_err:
-                    print(f"[WARNING] Could not capture or upload screenshot: {screenshot_err}", flush=True)
-            sys.exit(1)
-
-        with page.expect_download(timeout=60000) as download_info:
-            download_btn.click()
-
-        download = download_info.value
-        local_filename = IMAGE_DIR / "pin.png"
-        download.save_as(local_filename)
-        print(f"✅ Image downloaded successfully: {local_filename}", flush=True)
-
-        # Final random wait before exit
-        print("[STEP] Performing final random wait before exit (30-60 seconds)...", flush=True)
-        custom_random_wait(MIN_RANDOM_WAIT_LONG, MAX_RANDOM_WAIT_LONG)
-
-        # Update status to both True
-        status_data["generate_content"] = True
-        status_data["generate_image"] = True
-        with STATUS_FILE.open("w", encoding="utf-8") as f:
-            json.dump(status_data, f, indent=4, ensure_ascii=False)
-
-        print("[DONE] Image download successfully processed.", flush=True)
-
-    except SystemExit:
-        raise
-    except Exception as e:
-        print("[ERROR]", e, flush=True)
-        if page is not None:
-            try:
-                screenshot_path = capture_error_screenshot(page)
-                upload_to_onlyfiles(screenshot_path)
-            except Exception as screenshot_err:
-                print(f"[WARNING] Could not capture or upload screenshot: {screenshot_err}", flush=True)
+    if not success:
+        print("❌ Image generation failed after retries. Exiting program.", flush=True)
         sys.exit(1)
 
-    finally:
-        if browser:
-            try:
-                browser.close()
-            except:
-                pass
-        try:
-            pw_cm.__exit__(None, None, None)
-        except:
-            pass
-        print("[DONE] Script finished", flush=True)
+    # Parse response and download the first image
+    try:
+        resp_data = json.loads(api_response)
+    except Exception as e:
+        print(f"[ERROR] Failed to parse image API response: {e}", flush=True)
+        sys.exit(1)
+
+    images = resp_data.get("images", [])
+    if not images:
+        print("[ERROR] No images returned in API response.", flush=True)
+        sys.exit(1)
+
+    first_url = images[0]["url"]
+    print(f"[STEP] Downloading generated image: {first_url}", flush=True)
+    if not download_image(first_url, IMAGE_PATH):
+        print("❌ Failed to download generated image. Exiting program.", flush=True)
+        sys.exit(1)
+    print(f"✅ Image downloaded successfully: {IMAGE_PATH}", flush=True)
+
+    # Update status to both True
+    status_data["generate_content"] = True
+    status_data["generate_image"] = True
+    with STATUS_FILE.open("w", encoding="utf-8") as f:
+        json.dump(status_data, f, indent=4, ensure_ascii=False)
+
+    print("[DONE] Image generation successfully processed.", flush=True)
 
 
 if __name__ == "__main__":

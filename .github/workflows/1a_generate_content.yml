@@ -60,7 +60,6 @@ jobs:
 
     - name: Run Script
       env:
-        DECRYPT_KEY: ${{ secrets.DECRYPT_KEY }}
         GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       run: |
         python generate_content.py
@@ -75,7 +74,7 @@ jobs:
 
     - name: Commit and Push Changes (If updated)
       run: |
-        git add json/article.json data/topics.txt json/status.json json/config.json locators/
+        git add json/article.json data/topics.txt json/status.json
 
         if git diff --staged --quiet; then
           echo "[INFO] No changes detected. Skipping push."

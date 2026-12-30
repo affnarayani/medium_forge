@@ -133,6 +133,7 @@ def run():
             headless=HEADLESS,
             args=[
                 "--start-maximized",
+                "--window-position=-32000,-32000",
                 "--disable-blink-features=AutomationControlled"
             ]
         )

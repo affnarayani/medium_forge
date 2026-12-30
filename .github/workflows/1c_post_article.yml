@@ -44,11 +44,23 @@ jobs:
         sudo systemctl start warp-svc
         sleep 2
 
-        warp-cli --accept-tos registration new || warp-cli registration new
+        # Register (idempotent)
+        warp-cli --accept-tos registration new 2>/dev/null || true
 
-        warp-cli --accept-tos mode warp || warp-cli mode warp
+        # Set mode warp (idempotent)
+        warp-cli --accept-tos mode warp 2>/dev/null || true
 
-        warp-cli --accept-tos connect || warp-cli connect
+        # Connect with retry (up to 3 attempts)
+        for i in 1 2 3; do
+          echo "[WARP] Connect attempt $i/3..."
+          warp-cli --accept-tos connect && break
+          echo "[WARP] Connect attempt $i failed, retrying in 5s..."
+          sleep 5
+        done
+
+        # Verify connection
+        echo "[WARP] Connection status:"
+        warp-cli status || true
         sleep 5
 
         curl https://cloudflare.com/cdn-cgi/trace

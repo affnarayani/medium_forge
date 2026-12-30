@@ -27,7 +27,7 @@ if not DECRYPT_KEY:
 # =========================
 HEADLESS = get("headless", True)
 USER_AGENT = get("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36")
-MEDIUM_URL = get("medium_url", "https://medium.com/new-story?source=---top_nav_layout_nav--------------------------------------------")
+MEDIUM_URL = get("medium_url", "https://medium.com/new-story")
 PBKDF2_ITERATIONS = get("pbkdf2_iterations", 200000)
 
 MEDIUM_COOKIES_FILE = Path("medium_cookies/medium_cookies.json.encrypted")

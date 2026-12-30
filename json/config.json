@@ -18,7 +18,7 @@
   "min_random_wait_short_3": 6,
   "max_random_wait_short_3": 12,
   "chatgpt_url": "https://chatgpt.com/",
-  "medium_url": "https://medium.com/new-story?source=---top_nav_layout_nav--------------------------------------------",
+  "medium_url": "https://medium.com/new-story",
   "max_retries": 10,
   "max_code_block_check_cycles": 15,
   "auto_correct_locator": true,

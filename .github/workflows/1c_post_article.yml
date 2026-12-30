@@ -13,6 +13,7 @@ env:
 jobs:
   run-script:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
 
     steps:
@@ -34,24 +35,65 @@ jobs:
       run: |
         git pull origin ${GITHUB_REF_NAME} --rebase
 
-    - name: Install and Start Cloudflare WARP (TUN Global Mode)
+    - name: Install and Start Cloudflare WARP (Robust)
       run: |
+        set -e
         curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
         echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
 
         sudo apt-get update && sudo apt-get install -y cloudflare-warp
 
         sudo systemctl start warp-svc
-        sleep 2
+        for i in $(seq 1 10); do
+          if warp-cli --accept-tos status >/dev/null 2>&1; then
+            break
+          fi
+          sleep 1
+        done
 
-        warp-cli --accept-tos registration new || warp-cli registration new
+        warp-cli --accept-tos registration new || true
+        warp-cli --accept-tos mode warp || true
 
-        warp-cli --accept-tos mode warp || warp-cli mode warp
+        CONNECTED=0
+        for attempt in 1 2 3; do
+          echo "[WARP] Connect attempt $attempt..."
+          warp-cli --accept-tos connect || true
 
-        warp-cli --accept-tos connect || warp-cli connect
-        sleep 5
+          for i in $(seq 1 15); do
+            TRACE=$(curl -fsS --max-time 8 https://cloudflare.com/cdn-cgi/trace || true)
+            if echo "$TRACE" | grep -qE '^warp=(on|plus)$'; then
+              echo "$TRACE" | grep -E '^(ip|fl|warp|loc|gateway)=' || true
+              CONNECTED=1
+              break
+            fi
+            sleep 2
+          done
 
-        curl https://cloudflare.com/cdn-cgi/trace
+          if [ "$CONNECTED" -eq 1 ]; then
+            break
+          fi
+
+          echo "[WARP] Reconnecting..."
+          warp-cli --accept-tos disconnect || true
+          sleep 2
+        done
+
+        if [ "$CONNECTED" -ne 1 ]; then
+          echo "::error::Cloudflare WARP failed to reach warp=on/plus"
+          exit 1
+        fi
+
+        # Pre-flight check for Medium components/edge
+        CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -A "Mozilla/5.0" https://medium.com/new-story || true)
+        echo "[PREFLIGHT] medium.com HTTP status: $CODE"
+        if [ "$CODE" -eq 403 ] || [ "$CODE" -eq 429 ] || [ "$CODE" -eq 000 ]; then
+          echo "[PREFLIGHT] Possible IP block/challenge, cycling WARP once..."
+          warp-cli --accept-tos disconnect || true
+          sleep 2
+          warp-cli --accept-tos connect || true
+          sleep 6
+          curl -fsS --max-time 8 https://cloudflare.com/cdn-cgi/trace | grep -E '^(ip|warp|loc)=' || true
+        fi
 
     - name: Install Dependencies
       run: |
@@ -69,7 +111,7 @@ jobs:
       if: failure()
       uses: actions/upload-artifact@v4
       with:
-        name: substack-error-screenshot
+        name: medium-error-screenshot
         path: error/error_screenshot.png
         retention-days: 7
 

@@ -16,69 +16,114 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
 
     steps:
-    - name: Checkout repository code
-      uses: actions/checkout@v5
+      - name: Checkout repository code
+        uses: actions/checkout@v5
 
-    - name: Set up Python
-      uses: actions/setup-python@v6
-      with:
-        python-version: '3.11'
-        cache: 'pip'
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
 
-    - name: Configure Git
-      run: |
-        git config --global user.name "github-actions[bot]"
-        git config --global user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Configure Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-    - name: Pull Latest Changes (Maintain Persistence)
-      run: |
-        git pull origin ${GITHUB_REF_NAME} --rebase
+      - name: Pull Latest Changes (Maintain Persistence)
+        run: |
+          git pull origin "${GITHUB_REF_NAME}" --rebase
 
-    - name: Install and Start Cloudflare WARP (TUN Global Mode)
-      run: |
-        curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-        echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+      - name: Install and Start Cloudflare WARP (TUN Global Mode)
+        run: |
+          set -euo pipefail
 
-        sudo apt-get update && sudo apt-get install -y cloudflare-warp
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          CODENAME=$(lsb_release -cs)
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${CODENAME} main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
 
-        sudo systemctl start warp-svc
-        sleep 2
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
 
-        warp-cli --accept-tos registration new || warp-cli registration new
+          sudo systemctl enable --now warp-svc
 
-        warp-cli --accept-tos mode warp || warp-cli mode warp
+          for i in $(seq 1 15); do
+            if warp-cli --accept-tos status >/dev/null 2>&1 || warp-cli status >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
 
-        warp-cli --accept-tos connect || warp-cli connect
-        sleep 5
+          if warp-cli --help 2>&1 | grep -q -- "--accept-tos"; then
+            WARP_CLI="warp-cli --accept-tos"
+          else
+            WARP_CLI="warp-cli"
+          fi
 
-        curl https://cloudflare.com/cdn-cgi/trace
+          $WARP_CLI registration new || true
+          $WARP_CLI mode warp
+          $WARP_CLI connect
 
-    - name: Install Dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        patchright install chromium
+          CONNECTED=0
+          for i in $(seq 1 20); do
+            TRACE=$(curl -fsS --max-time 10 https://cloudflare.com/cdn-cgi/trace || true)
+            echo "$TRACE"
+            if echo "$TRACE" | grep -qE '^warp=(on|plus)$'; then
+              CONNECTED=1
+              break
+            fi
+            sleep 2
+          done
 
-    - name: Execute Automation Script
-      env:
-        DECRYPT_KEY: ${{ secrets.DECRYPT_KEY }}
-      run: |
-        python post_article.py
+          if [ "$CONNECTED" -ne 1 ]; then
+            echo "WARP tunnel did not reach warp=on state" >&2
+            sudo journalctl -u warp-svc -n 50 --no-pager || true
+            exit 1
+          fi
 
-    - name: Upload Error Screenshot if script fails
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: substack-error-screenshot
-        path: error/error_screenshot.png
-        retention-days: 7
+          echo "=== Test Request Headers & CF Ray ==="
+          curl -i -sS --max-time 15 \
+            -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36" \
+            -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
+            https://cloudflare.com/ | head -n 25 || true
 
-    - name: Commit and Push updated article.json
-      if: success()
-      run: |
-        git config --global user.name "github-actions[bot]"
-        git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git add json/article.json json/status.json
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          patchright install chromium
 
-        git diff-index --quiet HEAD || git commit -m "chore: mark article as posted [skip ci]"
-        git push origin ${GITHUB_REF_NAME}
+      - name: Execute Automation Script
+        env:
+          DECRYPT_KEY: ${{ secrets.DECRYPT_KEY }}
+        run: |
+          python post_article.py
+
+      - name: Upload Error Screenshot if script fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: substack-error-screenshot
+          path: error/error_screenshot.png
+          retention-days: 7
+
+      - name: Commit and Push updated article.json
+        if: success()
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add json/article.json json/status.json
+
+          git diff-index --quiet HEAD || git commit -m "chore: mark article as posted [skip ci]"
+          git push origin "${GITHUB_REF_NAME}"
+
+      - name: Disconnect Cloudflare WARP (Cleanup)
+        if: always()
+        run: |
+          if command -v warp-cli >/dev/null 2>&1; then
+            if warp-cli --help 2>&1 | grep -q -- "--accept-tos"; then
+              warp-cli --accept-tos disconnect || true
+            else
+              warp-cli disconnect || true
+            fi
+          fi

@@ -1,5 +1,5 @@
 {
-  "headless": true,
+  "headless": false,
   "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36",
   "min_absolute_wait": 15,
   "max_absolute_wait": 30,
